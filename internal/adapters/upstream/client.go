@@ -88,7 +88,7 @@ func (u Client) Recognize(parent context.Context, id, language, media string, im
 	_ = writer.Close()
 
 	// multipart の終端を確定してから送信し、上流の本文上限も指定する。
-	data, status, err := u.post(ctx, "ocr", writer.FormDataContentType(), &body, 1<<20)
+	data, status, err := u.post(ctx, "ocr", writer.FormDataContentType(), &body, jobs.MaxResult)
 
 	// 上流本文の詳細を公開せず、入力の帰属と座標を確認する。
 	switch {
@@ -111,12 +111,7 @@ func mimeDisposition(filename string) string {
 // Translate は検証済みの翻訳入力を AI に渡し、入力と同じ順序のセグメント結果を返す。
 // 通信や期限の異常はリクエスト全体の失敗、欠落・重複のある応答は個別の失敗として表す。
 func (u Client) Translate(parent context.Context, input jobs.Translation) (jobs.Translations, jobs.Failure) {
-	// 操作中に表示する PREVIEW は、静止画向け処理より短い待ち時間で終了させる。
-	timeout := 10 * time.Second
-	if input.Mode == "PREVIEW" {
-		timeout = 5 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeout(parent, input.Timeout())
 	defer cancel()
 
 	// 上流が正常応答できたときだけ、個別の結果を照合する段階へ進む。

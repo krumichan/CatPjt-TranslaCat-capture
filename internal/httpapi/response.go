@@ -53,6 +53,9 @@ func respond(c *gin.Context, status int, body any) {
 
 // fail は機密入力や上流のエラー本文を返さない。
 func fail(c *gin.Context, failure jobs.Failure) {
+	if failure.Reason != "" {
+		c.Header("X-TranslaCat-Retry-Reason", failure.Reason)
+	}
 	if failure.RetryAfter != "" {
 		c.Header("Retry-After", failure.RetryAfter)
 	}

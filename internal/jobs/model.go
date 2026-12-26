@@ -10,6 +10,7 @@ import (
 type Failure struct {
 	Code       string
 	RetryAfter string
+	Reason     string
 }
 
 // Accepted は再送されても同じジョブと有効期限を示す。
@@ -54,4 +55,12 @@ type TranslatedSegment struct {
 type Translations struct {
 	ID       string              `json:"requestId"`
 	Segments []TranslatedSegment `json:"segments"`
+}
+
+// Timeout は翻訳枠の再試行案内と AI の呼び出し期限を同じ値にする。
+func (input Translation) Timeout() time.Duration {
+	if input.Mode == "PREVIEW" {
+		return 5 * time.Second
+	}
+	return 10 * time.Second
 }
