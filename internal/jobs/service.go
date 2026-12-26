@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -30,6 +31,7 @@ type job struct {
 	image       []byte
 	deadline    time.Time
 	cancel      context.CancelFunc
+	dispatched  bool
 }
 
 type window struct {
@@ -60,10 +62,15 @@ type jobClaim struct {
 }
 
 type memoryJobs struct {
-	mu      sync.Mutex
-	jobs    map[string]*job
-	replays map[replayKey]*job
-	queue   chan string
+	mu        sync.Mutex
+	jobs      map[string]*job
+	replays   map[replayKey]*job
+	history   []*job
+	active    []*job
+	recent    map[int64][]time.Time
+	usedBytes int
+	wake      chan struct{}
+	now       func() time.Time
 }
 
 // Model はOCRと翻訳の外部委譲境界。作業の取得と一時保存には関与しない。
@@ -77,14 +84,20 @@ type Service struct {
 	ai         Model
 	repository jobRepository
 	mu         sync.Mutex
-	uploads    chan struct{}
-	translates chan struct{}
+	uploads    slots
+	translates slots
 	windows    map[int64]window
 }
 
 // NewMemoryStore は期限付き画像をプロセス内だけで保管するリポジトリを作る。
 func NewMemoryStore() *memoryJobs {
-	return &memoryJobs{jobs: make(map[string]*job), replays: make(map[replayKey]*job), queue: make(chan string, 32)}
+	return &memoryJobs{
+		jobs:    make(map[string]*job),
+		replays: make(map[replayKey]*job),
+		recent:  make(map[int64][]time.Time),
+		wake:    make(chan struct{}, 1),
+		now:     time.Now,
+	}
 }
 
 // NewService は注入された AI とリポジトリを使い、OCR ワーカーと定期破棄処理を開始する。
@@ -94,8 +107,8 @@ func NewService(ctx context.Context, ai Model, repository jobRepository) *Servic
 	s := &Service{
 		ai:         ai,
 		repository: repository,
-		uploads:    make(chan struct{}, 4),
-		translates: make(chan struct{}, 8),
+		uploads:    slots{until: make([]time.Time, 4)},
+		translates: slots{until: make([]time.Time, 8)},
 		windows:    make(map[int64]window),
 	}
 
@@ -116,36 +129,22 @@ func (s *memoryJobs) enqueue(owner int64, key, imageID, language, mediaType stri
 	_, _ = hash.Write([]byte(imageID + ":" + language + ":" + mediaType + ":"))
 	_, _ = hash.Write(image)
 	fingerprint := [32]byte(hash.Sum(nil))
-	now := time.Now().UTC()
 
 	// 同じキーの判定と受付を同じロックに入れ、同時再送を二重登録しない。
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if prior := s.replays[replayKey{owner, key}]; prior != nil && now.Before(prior.view.Expires) {
+	now := s.now()
+	s.pruneLocked(now, false)
+	if prior := s.replays[replayKey{owner, key}]; prior != nil {
 		if prior.fingerprint != fingerprint {
 			return Accepted{}, Failure{Code: "IDEMPOTENCY_CONFLICT"}
 		}
 		return prior.view.Accepted, Failure{}
 	}
 
-	// 完了済みの結果もメモリ上限に含め、アカウント別の作業数と受付数を制限する。
-	active, recent, total := 0, 0, 0
-	for _, j := range s.jobs {
-		running := now.Before(j.deadline) && (j.view.Status == "QUEUED" || j.view.Status == "RUNNING")
-		if running {
-			total++
-		}
-		if j.key.owner == owner {
-			if running {
-				active++
-			}
-			if j.deadline.Add(time.Minute - jobDeadline).After(now) {
-				recent++
-			}
-		}
-	}
-	if active >= 2 || recent >= 10 || total >= 16 || len(s.jobs) >= 256 {
-		return Accepted{}, Failure{Code: "RATE_LIMITED", RetryAfter: "5"}
+	// 再送には新たな予算を使わない。新規受付だけが実行枠・結果予約・履歴枠を必要とする。
+	if failure := s.admission(owner, now); failure.Code != "" {
+		return Accepted{}, failure
 	}
 
 	// 受付枠があると分かった後で公開 ID を採番し、保存期限と実行期限を同じ時点から求める。
@@ -155,7 +154,7 @@ func (s *memoryJobs) enqueue(owner int64, key, imageID, language, mediaType stri
 	}
 	jobKey := replayKey{owner, key}
 	j := &job{
-		view:        View{Accepted: Accepted{id, "QUEUED", now.Add(retention)}},
+		view:        View{Accepted: Accepted{id, "QUEUED", now.Add(retention).UTC()}},
 		key:         jobKey,
 		fingerprint: fingerprint,
 		imageID:     imageID,
@@ -165,15 +164,15 @@ func (s *memoryJobs) enqueue(owner int64, key, imageID, language, mediaType stri
 		deadline:    now.Add(jobDeadline),
 	}
 
-	// 待ち行列への通知が成功した場合にだけ、ジョブと再送キーを同じロック内で公開する。
-	select {
-	case s.queue <- id:
-		s.jobs[id] = j
-		s.replays[jobKey] = j
-		return j.view.Accepted, Failure{}
-	default:
-		return Accepted{}, Failure{Code: "RATE_LIMITED", RetryAfter: "5"}
-	}
+	// 最大応答分を予約してから公開する。取消済みの ID が通知用チャネルを占有することはない。
+	s.jobs[id] = j
+	s.replays[jobKey] = j
+	s.history = append(s.history, j)
+	s.active = append(s.active, j)
+	s.recent[owner] = append(s.recent[owner], now.Add(time.Minute))
+	s.usedBytes += MaxResult
+	s.notify()
+	return j.view.Accepted, Failure{}
 }
 
 // get は同じ所有者の有効なジョブを返し、cancel が true の場合は取消を確定する。
@@ -182,8 +181,8 @@ func (s *memoryJobs) get(owner int64, id string, cancel bool) (View, Failure) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j := s.jobs[id]
-	now := time.Now()
-	if j == nil || j.key.owner != owner || !now.Before(j.view.Expires) {
+	now := s.now()
+	if j == nil || j.key.owner != owner || !now.Before(j.expiry()) {
 		return View{}, Failure{Code: "NOT_FOUND"}
 	}
 
@@ -207,14 +206,37 @@ func (s *Service) worker(ctx context.Context) {
 	}
 }
 
-// next は所有リポジトリの通知を受け、停止中は新しい通知を待たない。
-func (s *memoryJobs) next(ctx context.Context) (string, bool) {
+// notify は作業の有無だけを通知する。複数の受付を一つにまとめても順序は active に残る。
+func (s *memoryJobs) notify() {
 	select {
-	case <-ctx.Done():
-		return "", false
-	case id := <-s.queue:
-		return id, true
+	case s.wake <- struct{}{}:
+	default:
 	}
+}
+
+// next は受付順に一度だけ ID を渡す。通知後の取消は claim でも再確認する。
+func (s *memoryJobs) next(ctx context.Context) (string, bool) {
+	for ctx.Err() == nil {
+		// 取り出しと次の待機者への通知を同じロック内で行う。
+		s.mu.Lock()
+		for _, j := range s.active {
+			if j.view.Status == "QUEUED" && !j.dispatched {
+				j.dispatched = true
+				s.notify()
+				s.mu.Unlock()
+				return j.view.ID, true
+			}
+		}
+		s.mu.Unlock()
+
+		// 既に取消済みの通知だけを受けた場合も、停止を妨げず再確認する。
+		select {
+		case <-ctx.Done():
+			return "", false
+		case <-s.wake:
+		}
+	}
+	return "", false
 }
 
 // process は実行権を取得できたジョブだけを AI に送り、結果をリポジトリに渡す。
@@ -248,7 +270,7 @@ func (s *memoryJobs) claim(parent context.Context, id string) *jobClaim {
 	j := s.jobs[id]
 	if j == nil ||
 		j.view.Status != "QUEUED" ||
-		!time.Now().Before(j.deadline) ||
+		!s.now().Before(j.deadline) ||
 		parent.Err() != nil {
 		return nil
 	}
@@ -276,11 +298,16 @@ func (s *memoryJobs) complete(parent context.Context, claim *jobClaim, result js
 	}
 
 	// 成功した AI 応答でも、受付期限に間に合わなかった結果は公開しない。
-	if !time.Now().Before(j.deadline) {
+	if !s.now().Before(j.deadline) {
 		failure = "OCR_DEADLINE_EXCEEDED"
+	} else if len(result) > MaxResult {
+		failure = "OCR_UNAVAILABLE"
 	}
 	if failure == "" {
-		s.finish(j, "SUCCEEDED", result, "")
+		// 上流の余分なバッファ容量を保持せず、実際に保管する長さだけを計上する。
+		saved := make(json.RawMessage, len(result))
+		copy(saved, result)
+		s.finish(j, "SUCCEEDED", saved, "")
 	} else {
 		s.finish(j, "FAILED", nil, failure)
 	}
@@ -288,6 +315,15 @@ func (s *memoryJobs) complete(parent context.Context, claim *jobClaim, result js
 
 // finish はロック内で作業を終わらせ、残っている画像と取消ハンドルを解放する。
 func (s *memoryJobs) finish(j *job, status string, result json.RawMessage, code string) {
+	// 終了済みの取消では実データ分だけを返し、重複取消で予約を二重に返さない。
+	if i := slices.Index(s.active, j); i >= 0 {
+		s.active = slices.Delete(s.active, i, i+1)
+		s.usedBytes -= MaxResult
+	} else {
+		s.usedBytes -= len(j.view.Result)
+	}
+	s.usedBytes += len(result)
+
 	// 参照を失う前に画像を消去し、実行中の処理へ終了を伝える。待機中は取消ハンドルがない。
 	clear(j.image)
 	j.image = nil
@@ -325,19 +361,7 @@ func (s *Service) janitor(ctx context.Context) {
 func (s *memoryJobs) prune(now time.Time, stopping bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, j := range s.jobs {
-		// 新しいジョブが同じ再送キーを使う場合、その索引は古いジョブの破棄で消さない。
-		if stopping || !now.Before(j.view.Expires) {
-			s.finish(j, "CANCELED", nil, "")
-			if s.replays[j.key] == j {
-				delete(s.replays, j.key)
-			}
-			delete(s.jobs, id)
-		} else if !now.Before(j.deadline) &&
-			(j.view.Status == "QUEUED" || j.view.Status == "RUNNING") {
-			s.finish(j, "FAILED", nil, "OCR_DEADLINE_EXCEEDED")
-		}
-	}
+	s.pruneLocked(now, stopping)
 }
 
 // newID は保存と公開に使用する正準UUIDを生成する。
@@ -354,13 +378,8 @@ func newID() (string, error) {
 }
 
 // ReserveUpload は本文読み込み前に処理枠を確保する。成功時は返された関数で必ず解放する。
-func (s *Service) ReserveUpload() (func(), bool) {
-	select {
-	case s.uploads <- struct{}{}:
-		return func() { <-s.uploads }, true
-	default:
-		return nil, false
-	}
+func (s *Service) ReserveUpload() (func(), Failure) {
+	return s.uploads.reserve(time.Now(), UploadTimeout, "UPLOAD")
 }
 
 // Enqueue は認証済み所有者に作業を登録する。同じ再送キーは同じ受付結果を返す。
@@ -376,31 +395,32 @@ func (s *Service) Inspect(owner int64, id string, cancel bool) (View, Failure) {
 // Translate は所有者とプロセスの予算を取得後、取消を上流の一回の呼び出しへ伝える。
 func (s *Service) Translate(ctx context.Context, owner int64, input Translation) (Translations, Failure) {
 	// 同時実行枠を確保できた呼び出しだけが所有者予算を消費する。
-	limited := Failure{Code: "RATE_LIMITED", RetryAfter: "1"}
-	select {
-	case s.translates <- struct{}{}:
-		defer func() { <-s.translates }()
-	default:
-		return Translations{}, limited
+	release, limit := s.translates.reserve(time.Now(), input.Timeout(), "TRANSLATION")
+	if limit.Code != "" {
+		return Translations{}, limit
 	}
-	if !s.reserveTranslation(owner, time.Now()) {
-		return Translations{}, limited
+	defer release()
+	if failure := s.reserveTranslation(owner, time.Now()); failure.Code != "" {
+		return Translations{}, failure
 	}
 
 	return s.ai.Translate(ctx, input)
 }
 
 // reserveTranslation は owner の一分間の翻訳枠を一件消費する。
-// 同じ枠の 70 件目を超えるか、新しい所有者を登録できない場合は false を返す。
-func (s *Service) reserveTranslation(owner int64, now time.Time) bool {
+// 同じ枠の 70 件目を超えるか、新しい所有者を登録できない場合は再試行時刻を返す。
+func (s *Service) reserveTranslation(owner int64, now time.Time) Failure {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	// 使用中の所有者を追い出さず、上限に達した時点で期限切れの枠だけを回収する。
+	var first time.Time
 	if len(s.windows) >= 10000 {
 		for id, limit := range s.windows {
 			if !now.Before(limit.expires) {
 				delete(s.windows, id)
+			} else if first.IsZero() || limit.expires.Before(first) {
+				first = limit.expires
 			}
 		}
 	}
@@ -408,7 +428,7 @@ func (s *Service) reserveTranslation(owner int64, now time.Time) bool {
 	// 既存の所有者は現在の枠を引き継ぐ。新規の所有者だけに枠数の上限を適用する。
 	current, exists := s.windows[owner]
 	if !exists && len(s.windows) >= 10000 {
-		return false
+		return limited("TRANSLATION_OWNERS", first.Sub(now))
 	}
 
 	// 個別の期限を先に更新し、同じロック内で上限判定と消費を行う。
@@ -416,9 +436,9 @@ func (s *Service) reserveTranslation(owner int64, now time.Time) bool {
 		current = window{expires: now.Add(time.Minute)}
 	}
 	if current.count >= 70 {
-		return false
+		return limited("TRANSLATION_MINUTE", current.expires.Sub(now))
 	}
 	current.count++
 	s.windows[owner] = current
-	return true
+	return Failure{}
 }

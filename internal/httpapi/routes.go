@@ -30,6 +30,11 @@ type handlers struct{ jobs *jobs.Service }
 
 // Routes は公開 REST パスを維持し、認証した所有者と業務サービスを接続する。
 func Routes(svc *jobs.Service, auth VerifySession) http.Handler {
+	return RoutesForReplica(svc, auth, Replica{})
+}
+
+// RoutesForReplica は認証後に OCR の担当を検査し、翻訳は分割対象から外す。
+func RoutesForReplica(svc *jobs.Service, auth VerifySession, partition Replica) http.Handler {
 	s := handlers{jobs: svc}
 	// ルートの正規化とパニック時の公開エラー形式を、各ルートを追加する前に決める。
 	router := gin.New()
@@ -44,9 +49,10 @@ func Routes(svc *jobs.Service, auth VerifySession) http.Handler {
 	// 稼働確認はモデルやセッションに接続しない。保護が必要な操作だけを同じ認証グループへ登録する。
 	router.GET("/healthz", func(c *gin.Context) { respond(c, 204, nil) })
 	group := router.Group(api, requireSession(auth))
-	group.POST("/ocr-jobs", s.create)
-	group.GET("/ocr-jobs/:id", s.read)
-	group.DELETE("/ocr-jobs/:id", s.read)
+	ocr := group.Group("/ocr-jobs", partition.requireReplica)
+	ocr.POST("", s.create)
+	ocr.GET("/:id", s.read)
+	ocr.DELETE("/:id", s.read)
 	group.POST("/translations", s.translate)
 	return router
 }
@@ -81,9 +87,9 @@ func (s handlers) create(c *gin.Context) {
 	}
 
 	// 取得した枠は、読み取り・保存の成功と失敗のどちらでも返却する。
-	release, ok := s.jobs.ReserveUpload()
-	if !ok {
-		fail(c, jobs.Failure{Code: "RATE_LIMITED", RetryAfter: "5"})
+	release, limit := s.jobs.ReserveUpload()
+	if limit.Code != "" {
+		fail(c, limit)
 		return
 	}
 	defer release()

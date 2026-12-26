@@ -32,6 +32,12 @@ func Run() {
 		log.Fatal("CAPTURE_AI_API_KEY is required")
 	}
 
+	// 片方だけの指定を単独運転とみなすと再送を別プロセスが受理できるため、起動前に拒否する。
+	partition, err := httpapi.ParseReplica(os.Getenv("CAPTURE_REPLICA_COUNT"), os.Getenv("CAPTURE_REPLICA_SLOT"))
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	// 上流設定の確認後にワーカーを起動し、指定されていない待受先はローカルに限定する。
 	gin.SetMode(gin.ReleaseMode)
 	svc := jobs.NewService(ctx, upstream.New(client, base, key), jobs.NewMemoryStore())
@@ -43,9 +49,9 @@ func Run() {
 	// リクエストの読み取りとアイドル接続を制限し、終了時は受付を先に止める。
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           httpapi.Routes(svc, httpapi.SessionVerifier(client, sessionURL)),
+		Handler:           httpapi.RoutesForReplica(svc, httpapi.SessionVerifier(client, sessionURL), partition),
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
+		ReadTimeout:       jobs.UploadTimeout,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
