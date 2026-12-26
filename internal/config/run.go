@@ -26,10 +26,25 @@ func Run() {
 	// 既知の上流に限定し、リダイレクト先へ認証情報を転送しない。
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	sessionURL := endpoint("TRANSLACAT_SESSION_URL")
-	base := strings.TrimRight(endpoint("CAPTURE_AI_URL"), "/")
-	key := os.Getenv("CAPTURE_AI_API_KEY")
-	if key == "" {
-		log.Fatal("CAPTURE_AI_API_KEY is required")
+
+	// 有効な機能だけに AI を渡す。片方でも利用する場合は従来どおり接続先とキーを必須にする。
+	ocr := enabled("CAPTURE_OCR_ENABLED")
+	translation := enabled("CAPTURE_TRANSLATION_ENABLED")
+	var recognizer jobs.Recognizer
+	var translator jobs.Translator
+	if ocr || translation {
+		base := strings.TrimRight(endpoint("CAPTURE_AI_URL"), "/")
+		key := os.Getenv("CAPTURE_AI_API_KEY")
+		if key == "" {
+			log.Fatal("CAPTURE_AI_API_KEY is required")
+		}
+		clientAI := upstream.New(client, base, key)
+		if ocr {
+			recognizer = clientAI
+		}
+		if translation {
+			translator = clientAI
+		}
 	}
 
 	// 片方だけの指定を単独運転とみなすと再送を別プロセスが受理できるため、起動前に拒否する。
@@ -40,7 +55,7 @@ func Run() {
 
 	// 上流設定の確認後にワーカーを起動し、指定されていない待受先はローカルに限定する。
 	gin.SetMode(gin.ReleaseMode)
-	svc := jobs.NewService(ctx, upstream.New(client, base, key), jobs.NewMemoryStore())
+	svc := jobs.NewServiceWithModels(ctx, recognizer, translator, jobs.NewMemoryStore())
 	addr := os.Getenv("CAPTURE_LISTEN_ADDR")
 	if addr == "" {
 		addr = "127.0.0.1:8081"
@@ -70,6 +85,19 @@ func Run() {
 		log.Fatal("capture listener failed")
 	}
 	<-shutdownDone
+}
+
+// enabled は未設定時の既存機能を維持し、明示的な false だけを無効化とする。
+func enabled(name string) bool {
+	switch os.Getenv(name) {
+	case "", "true":
+		return true
+	case "false":
+		return false
+	default:
+		log.Fatalf("%s must be true or false", name)
+		return false
+	}
 }
 
 // endpoint は環境変数から HTTPS またはローカル検証用 HTTP の接続先を取得する。

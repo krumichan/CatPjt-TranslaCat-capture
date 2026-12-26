@@ -73,15 +73,26 @@ type memoryJobs struct {
 	now       func() time.Time
 }
 
-// Model はOCRと翻訳の外部委譲境界。作業の取得と一時保存には関与しない。
-type Model interface {
+// Recognizer は受付済みの画像だけを期限内に認識する。
+type Recognizer interface {
 	Recognize(context.Context, string, string, string, []byte) (json.RawMessage, string)
+}
+
+// Translator は画像の受付状態に依存せず、選択されたテキストを翻訳する。
+type Translator interface {
 	Translate(context.Context, Translation) (Translations, Failure)
+}
+
+// Model は両機能を一つの接続先で提供する既存のアダプター契約を保つ。
+type Model interface {
+	Recognizer
+	Translator
 }
 
 // Service は認識ジョブと翻訳を所有者スコープ・容量制限で管理する。
 type Service struct {
-	ai         Model
+	recognizer Recognizer
+	translator Translator
 	repository jobRepository
 	mu         sync.Mutex
 	uploads    slots
@@ -103,18 +114,26 @@ func NewMemoryStore() *memoryJobs {
 // NewService は注入された AI とリポジトリを使い、OCR ワーカーと定期破棄処理を開始する。
 // ctx はバックグラウンド処理の寿命を表す。アップロード枠と翻訳枠はサービス内で別に管理する。
 func NewService(ctx context.Context, ai Model, repository jobRepository) *Service {
+	return NewServiceWithModels(ctx, ai, ai, repository)
+}
+
+// NewServiceWithModels は nil の機能への新規要求を拒否し、所有者の照会・取消と定期破棄を維持する。
+func NewServiceWithModels(ctx context.Context, recognizer Recognizer, translator Translator, repository jobRepository) *Service {
 	// 画像受付と翻訳リクエストの枠を分け、片方の集中で同じ枠を使い切らないようにする。
 	s := &Service{
-		ai:         ai,
+		recognizer: recognizer,
+		translator: translator,
 		repository: repository,
 		uploads:    slots{until: make([]time.Time, 4)},
 		translates: slots{until: make([]time.Time, 8)},
 		windows:    make(map[int64]window),
 	}
 
-	// 受付状態と破棄処理が同じリポジトリを使えるよう、構築を終えてから実行を開始する。
-	for i := 0; i < 2; i++ {
-		go s.worker(ctx)
+	// OCR が無効なら待機中の画像に触れない。期限による削除は両機能が無効でも続ける。
+	if recognizer != nil {
+		for i := 0; i < 2; i++ {
+			go s.worker(ctx)
+		}
 	}
 	go s.janitor(ctx)
 	return s
@@ -252,10 +271,10 @@ func (s *Service) process(parent context.Context, id string) {
 	defer clear(claim.image)
 
 	// 不正画像以外の一時障害は残り時間内で一度だけ再試行する。
-	result, failure := s.ai.Recognize(claim.ctx, claim.imageID, claim.language, claim.mediaType, claim.image)
+	result, failure := s.recognizer.Recognize(claim.ctx, claim.imageID, claim.language, claim.mediaType, claim.image)
 	if failure != "" && failure != "OCR_DECODE_FAILED" &&
 		time.Until(claim.deadline) > time.Second && claim.ctx.Err() == nil {
-		result, failure = s.ai.Recognize(claim.ctx, claim.imageID, claim.language, claim.mediaType, claim.image)
+		result, failure = s.recognizer.Recognize(claim.ctx, claim.imageID, claim.language, claim.mediaType, claim.image)
 	}
 
 	// 外部呼び出しの間に取り消された可能性があるため、完了判定はリポジトリ側で行う。
@@ -379,11 +398,18 @@ func newID() (string, error) {
 
 // ReserveUpload は本文読み込み前に処理枠を確保する。成功時は返された関数で必ず解放する。
 func (s *Service) ReserveUpload() (func(), Failure) {
+	if s.recognizer == nil {
+		return nil, Failure{Code: "TEMPORARILY_UNAVAILABLE"}
+	}
 	return s.uploads.reserve(time.Now(), UploadTimeout, "UPLOAD")
 }
 
 // Enqueue は認証済み所有者に作業を登録する。同じ再送キーは同じ受付結果を返す。
 func (s *Service) Enqueue(owner int64, key, imageID, language, mediaType string, image []byte) (Accepted, Failure) {
+	// HTTP を経由しない呼び出しでも、処理できない画像や再送キーを保存しない。
+	if s.recognizer == nil {
+		return Accepted{}, Failure{Code: "TEMPORARILY_UNAVAILABLE"}
+	}
 	return s.repository.enqueue(owner, key, imageID, language, mediaType, image)
 }
 
@@ -394,6 +420,11 @@ func (s *Service) Inspect(owner int64, id string, cancel bool) (View, Failure) {
 
 // Translate は所有者とプロセスの予算を取得後、取消を上流の一回の呼び出しへ伝える。
 func (s *Service) Translate(ctx context.Context, owner int64, input Translation) (Translations, Failure) {
+	// 無効な機能には所有者予算も実行枠も割り当てない。
+	if s.translator == nil {
+		return Translations{}, Failure{Code: "TEMPORARILY_UNAVAILABLE"}
+	}
+
 	// 同時実行枠を確保できた呼び出しだけが所有者予算を消費する。
 	release, limit := s.translates.reserve(time.Now(), input.Timeout(), "TRANSLATION")
 	if limit.Code != "" {
@@ -404,7 +435,7 @@ func (s *Service) Translate(ctx context.Context, owner int64, input Translation)
 		return Translations{}, failure
 	}
 
-	return s.ai.Translate(ctx, input)
+	return s.translator.Translate(ctx, input)
 }
 
 // reserveTranslation は owner の一分間の翻訳枠を一件消費する。
